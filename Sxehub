@@ -1,0 +1,490 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+UIS = game:GetService("UserInputService")
+RunService = game:GetService("RunService")
+Stats = game:GetService("Stats")
+TweenService = game:GetService("TweenService")
+HttpService = game:GetService("HttpService")
+ReplicatedStorage = game:GetService("ReplicatedStorage")
+Workspace = game:GetService("Workspace")
+Lighting = game:GetService("Lighting")
+TeleportService = game:GetService("TeleportService")
+CoreGui = game:GetService("CoreGui")
+VirtualInputManager = game:GetService("VirtualInputManager")
+
+-- Unlimited FPS: remove Roblox's default 240 FPS cap. 0 = uncapped on most executors.
+pcall(function() if setfpscap then setfpscap(0) end end)
+
+-- Insta-reset state captured by the FireServer hook below.
+-- GUID is the first arg of the balloon payload. Defaults to a randomly-generated
+-- UUID so the payload is at least syntactically valid (an empty string was
+-- silently rejected by the server -- that's why the reset wasn't firing). If you
+-- have a known-good GUID, set `_G.SXE_RESET_GUID` before the script runs.
+local function _newGUID()
+    local hex = "0123456789abcdef"
+    local t = {}
+    for i = 1, 32 do t[#t+1] = hex:sub(math.random(1,16), math.random(1,16)) end
+    return table.concat(t, "", 1, 8) .. "-" .. table.concat(t, "", 9, 12)
+        .. "-" .. table.concat(t, "", 13, 16) .. "-" .. table.concat(t, "", 17, 20)
+        .. "-" .. table.concat(t, "", 21, 32)
+end
+
+local function makeOneWay(plat)
+    if not plat then return end
+    local rsConn
+    local lastY = nil
+    rsConn = game:GetService("RunService").Stepped:Connect(function()
+        if not plat or not plat.Parent then
+            if rsConn then rsConn:Disconnect() end
+            return
+        end
+        local char = game.Players.LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local currentY = hrp.Position.Y
+            if not lastY then lastY = currentY end
+            
+            local deltaY = currentY - lastY
+            local isMovingUp = (hrp.AssemblyLinearVelocity.Y > 1) or (deltaY > 0.01 and deltaY < 5)
+            
+            if isMovingUp then
+                plat.CanCollide = false
+            else
+                if currentY > plat.Position.Y + 0.1 then
+                    plat.CanCollide = true
+                else
+                    plat.CanCollide = false
+                end
+            end
+            
+            lastY = currentY
+        end
+    end)
+end
+
+GUID = GUID or _G.SXE_RESET_GUID or _newGUID()
+resetRemote = nil
+instaResetCooldown = false
+
+local old; old = hookfunction(Instance.new("RemoteEvent").FireServer, function(self, ...)
+    local args = {...}
+    local arg1 = args[1]
+
+    -- Capture the first RE/* remote the game itself fires -- that's the reset
+    -- target for instareset() below.
+    if not resetRemote and self.Name:sub(1, 3) == "RE/" then
+        resetRemote = self
+    end
+
+    if #self.Name == 67 and arg1 and typeof(arg1) == "string" then
+        if string.find(arg1, "StopTrying") then
+            print("ez bypass")
+            return
+        end
+    end
+    return old(self, ...)
+end)
+
+-- LPH_NO_VIRTUALIZE: real preprocessor directive under Luraph; harmless passthrough
+-- everywhere else. Declared once globally so every heavy hot-path body can wrap
+-- itself without each call site re-shimming.
+if not LPH_NO_VIRTUALIZE then LPH_NO_VIRTUALIZE = function(fn) return fn end end
+
+-- =====================================================================
+-- LAZY-LOAD QUEUE
+-- =====================================================================
+_G.__SXELazyQ = _G.__SXELazyQ or {}
+local function LazyInit(name, fn)
+    table.insert(_G.__SXELazyQ, { name = name, fn = LPH_NO_VIRTUALIZE(fn) })
+end
+task.defer(LPH_NO_VIRTUALIZE(function()
+    while true do
+        if #_G.__SXELazyQ > 0 then
+            local item = table.remove(_G.__SXELazyQ, 1)
+            local ok, err = pcall(item.fn)
+            if not ok then warn("[SXE Lazy]", item.name, err) end
+            task.wait(0.08)
+        else
+            task.wait(0.5)
+        end
+    end
+end))
+
+-- Persistent panel visibility store that survives script re-executes within the same Roblox session
+_G._SXEPanelVis = _G._SXEPanelVis or {}
+
+_G.lazyUIs = {}
+_G.addLazyUI = function(element, targetVis, isScreenGui, panelName)
+    if element then
+        if isScreenGui then
+            element.Enabled = false
+        else
+            element.Visible = false
+        end
+        table.insert(_G.lazyUIs, {element = element, targetVis = targetVis, isScreenGui = isScreenGui, cancelled = false, panelName = panelName})
+    end
+end
+_G.cancelLazyUI = function(element)
+    for _, item in ipairs(_G.lazyUIs) do
+        if item.element == element then
+            item.cancelled = true
+            break
+        end
+    end
+end
+task.delay(4.0, function()
+    for _, item in ipairs(_G.lazyUIs) do
+        if item.element and not item.cancelled then
+            local vis
+            if item.panelName then
+                -- Priority: _G store (survives re-exec) > Config.Visibilities > default true
+                local fromG = _G._SXEPanelVis[item.panelName]
+                if fromG ~= nil then
+                    vis = fromG
+                elseif Config and Config.Visibilities then
+                    local saved = Config.Visibilities[item.panelName]
+                    if saved ~= nil then vis = saved else vis = true end
+                else
+                    vis = item.targetVis
+                end
+            else
+                vis = item.targetVis
+            end
+            if item.isScreenGui then
+                pcall(function() item.element.Enabled = vis end)
+            elseif item.element.Parent then
+                pcall(function() item.element.Visible = vis end)
+            end
+        end
+    end
+    if _G.initRemoteSellLazy then
+        pcall(_G.initRemoteSellLazy)
+    end
+end)
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+pcall(function() Players.RespawnTime = 0 end)
+
+-- GLOBAL SCALE SYSTEM (Mobile Friendly Auto-Scaling)
+local GlobalUIScaleVal = 1
+local scaledGuis = {}
+
+local function getGlobalScale()
+    return GlobalUIScaleVal
+end
+
+local function updateAllGuisScale(newScale)
+    GlobalUIScaleVal = newScale
+    for sg, master in pairs(scaledGuis) do
+        pcall(function()
+            if sg and sg.Parent and master and master.Parent then
+                local scaleObj = master:FindFirstChild("SXE_GlobalScale")
+                if scaleObj then
+                    scaleObj.Scale = newScale
+                end
+                master.Size = UDim2.new(1 / newScale, 0, 1 / newScale, 0)
+            end
+        end)
+    end
+end
+
+local function registerScreenGui(sg)
+    local master = sg:FindFirstChild("SXE_MasterFrame")
+    if not master then
+        master = Instance.new("Frame")
+        master.Name = "SXE_MasterFrame"
+        master.BackgroundTransparency = 1
+        master.BorderSizePixel = 0
+        master.Parent = sg
+        
+        local scaleObj = Instance.new("UIScale")
+        scaleObj.Name = "SXE_GlobalScale"
+        scaleObj.Parent = master
+    end
+    scaledGuis[sg] = master
+    
+    pcall(function()
+        local scaleObj = master:FindFirstChild("SXE_GlobalScale")
+        if scaleObj then
+            scaleObj.Scale = GlobalUIScaleVal
+        end
+        master.Size = UDim2.new(1 / GlobalUIScaleVal, 0, 1 / GlobalUIScaleVal, 0)
+    end)
+    return master
+end
+
+local function recalculateScale()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local size = cam.ViewportSize
+    local h = size.Y
+    
+    local isMobile = UIS.TouchEnabled
+    local newScale = 1
+    if isMobile then
+        -- Mobile/Tablet scaling: aggressive down-scale to perfectly fit small landscape screens
+        newScale = math.clamp(h / 1000, 0.40, 0.58)
+    else
+        -- PC/Console scaling: standard comfortable scaling
+        newScale = math.clamp(h / 800, 0.65, 1.0)
+    end
+    updateAllGuisScale(newScale)
+end
+
+local cameraConn
+local function setupCameraListener()
+    if cameraConn then pcall(function() cameraConn:Disconnect() end) end
+    local cam = Workspace.CurrentCamera
+    if cam then
+        cameraConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(recalculateScale)
+        recalculateScale()
+    end
+end
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(setupCameraListener)
+task.spawn(setupCameraListener)
+
+local old = playerGui:FindFirstChild("SXEHub_V3"); if old then old:Destroy() end
+local gui_sg = Instance.new("ScreenGui"); gui_sg.Name = "SXEHub_V3"; gui_sg.ResetOnSpawn = false; gui_sg.IgnoreGuiInset = true; gui_sg.DisplayOrder = 9999999; gui_sg.Parent = playerGui
+local gui = registerScreenGui(gui_sg)
+
+-- SHARED TOGGLE STATE
+local ToggleState = {}
+local function regToggle(name, default)
+    if not ToggleState[name] then ToggleState[name] = {value = default or false, listeners = {}} end
+end
+local function getToggle(name) return ToggleState[name] and ToggleState[name].value or false end
+local function setToggle(name, val, skipNotify)
+    regToggle(name)
+    ToggleState[name].value = val
+    if not skipNotify then
+        for _, fn in ipairs(ToggleState[name].listeners) do pcall(fn, val) end
+    end
+end
+local function onToggleChanged(name, fn)
+    regToggle(name); table.insert(ToggleState[name].listeners, fn)
+end
+
+-- GLOBAL CONFIG FORWARD DECLARATIONS (to avoid undefined/shadowing issues)
+local Config
+local saveConfig
+local loadConfig
+
+-- THEME (SXE Pink)
+Themes = {
+    Light = {
+        Background=Color3.fromRGB(255,255,255), MainBackground=Color3.fromRGB(255,252,255),
+        Panel=Color3.fromRGB(255,249,252), Row=Color3.fromRGB(252,245,249), RowHover=Color3.fromRGB(250,238,245),
+        Accent=Color3.fromRGB(232,111,177), AccentLight=Color3.fromRGB(238,98,178),
+        Green=Color3.fromRGB(235,117,181), Red=Color3.fromRGB(237,150,189), Red2=Color3.fromRGB(220,104,162),
+        Text=Color3.fromRGB(236,108,174), Dim=Color3.fromRGB(205,151,180), Stroke=Color3.fromRGB(248,188,219),
+        SoftButton=Color3.fromRGB(249,240,245), SoftButtonHover=Color3.fromRGB(246,232,240),
+        SoftAccent=Color3.fromRGB(244,223,233), SoftAccentHover=Color3.fromRGB(241,213,228),
+        ToggleOff=Color3.fromRGB(255,231,243), ToggleOff2=Color3.fromRGB(255,236,245),
+        InputBg=Color3.fromRGB(255,255,255), SliderBg=Color3.fromRGB(243,204,223),
+        BlacklistHover=Color3.fromRGB(255,220,225), BlacklistLeave=Color3.fromRGB(255,240,248),
+    },
+    Dark = {
+        Background=Color3.fromRGB(20,20,20), MainBackground=Color3.fromRGB(15,15,15),
+        Panel=Color3.fromRGB(28,25,28), Row=Color3.fromRGB(35,30,35), RowHover=Color3.fromRGB(48,38,48),
+        Accent=Color3.fromRGB(232,111,177), AccentLight=Color3.fromRGB(238,98,178),
+        Green=Color3.fromRGB(235,117,181), Red=Color3.fromRGB(237,150,189), Red2=Color3.fromRGB(220,104,162),
+        Text=Color3.fromRGB(255,255,255), Dim=Color3.fromRGB(200,200,200), Stroke=Color3.fromRGB(60,40,55),
+        SoftButton=Color3.fromRGB(35,28,33), SoftButtonHover=Color3.fromRGB(45,35,42),
+        SoftAccent=Color3.fromRGB(55,38,48), SoftAccentHover=Color3.fromRGB(65,45,58),
+        ToggleOff=Color3.fromRGB(35,28,33), ToggleOff2=Color3.fromRGB(35,28,33),
+        InputBg=Color3.fromRGB(30,25,30), SliderBg=Color3.fromRGB(55,40,50),
+        BlacklistHover=Color3.fromRGB(80,35,45), BlacklistLeave=Color3.fromRGB(50,35,45),
+    }
+}
+Theme = {}
+for k, v in pairs(Themes.Light) do
+    Theme[k] = v
+end
+
+function applyTheme(themeName)
+    local fromTheme = {}
+    for k, v in pairs(Theme) do
+        fromTheme[k] = v
+    end
+    
+    local toTheme = Themes[themeName] or Themes.Light
+    for k, v in pairs(toTheme) do
+        Theme[k] = v
+    end
+    
+    -- Helper 1: Explicitly style panels to avoid color collision bugs
+    local function updatePanelTheme(f, isMain)
+        if not f then return end
+        f.BackgroundColor3 = isMain and toTheme.MainBackground or toTheme.Background
+        for _, child in ipairs(f:GetChildren()) do
+            if child:IsA("UIStroke") then
+                child.Color = toTheme.AccentLight
+            elseif child:IsA("Frame") then
+                if child.Size == UDim2.new(1,-24,0,1) then
+                    child.BackgroundColor3 = toTheme.AccentLight
+                elseif child.BackgroundTransparency == 1 and child.Size == UDim2.new(1,0,0,42) then
+                    for _, sub in ipairs(child:GetChildren()) do
+                        if sub:IsA("TextLabel") then
+                            if sub.TextSize == 16 or sub.TextSize == 12 then
+                                sub.TextColor3 = toTheme.Text
+                            elseif sub.TextSize == 10 then
+                                sub.TextColor3 = toTheme.Dim
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Helper 2: Explicitly style bottom bar
+    local function updateBottomBarTheme()
+        if not bottomBar then return end
+        bottomBar.BackgroundColor3 = toTheme.Background
+        for _, child in ipairs(bottomBar:GetChildren()) do
+            if child:IsA("UIStroke") then
+                child.Color = toTheme.AccentLight
+            elseif child:IsA("TextLabel") then
+                if child.Text == "SXE HUB PRIVAT" or child.Text == "|" or child.Text == "discord.gg/sxehub" then
+                    child.TextColor3 = toTheme.AccentLight
+                elseif child.Text == "By:@SE67 and @SXLVATORE" then
+                    child.TextColor3 = toTheme.Dim
+                end
+            elseif child:IsA("Frame") then
+                if child.Size == UDim2.new(0,1,0,36) then
+                    child.BackgroundColor3 = toTheme.Accent
+                end
+            end
+        end
+    end
+
+    -- Helper 3: Explicitly style admin panel rows
+    local function updateAdminPanelTheme()
+        if not apBG then return end
+        apBG.BackgroundColor3 = toTheme.Background
+        local idx = 0
+        for uid, row in pairs(apRows) do
+            if row and row.Parent then
+                idx = idx + 1
+                local isAlt = (idx % 2 == 0)
+                local rowCol = isAlt and toTheme.Row or toTheme.Panel
+                row.BackgroundColor3 = rowCol
+                local plr = Players:GetPlayerByUserId(uid)
+                local isBlacklisted = isPlayerBlacklisted and isPlayerBlacklisted(plr)
+                for _, child in ipairs(row:GetChildren()) do
+                    if child:IsA("Frame") then
+                        if child.Size == UDim2.fromOffset(34,34) then
+                            child.BackgroundColor3 = toTheme.InputBg
+                            local stroke = child:FindFirstChildOfClass("UIStroke")
+                            if stroke then stroke.Color = toTheme.Accent end
+                        elseif child.ZIndex == 12 then
+                            for _, btn in ipairs(child:GetChildren()) do
+                                if btn:IsA("TextButton") then
+                                    if btn.Name == "BlacklistBtn" then
+                                        btn.BackgroundColor3 = isBlacklisted and Color3.fromRGB(255, 60, 60) or toTheme.BlacklistLeave
+                                    else
+                                        btn.BackgroundColor3 = toTheme.SoftButton
+                                    end
+                                end
+                            end
+                        end
+                    elseif child:IsA("TextLabel") then
+                        if child.TextSize == 14 then
+                            child.TextColor3 = toTheme.Text
+                        elseif child.TextSize == 10 then
+                            child.TextColor3 = toTheme.Dim
+                        elseif child.TextSize == 11 then
+                            child.TextColor3 = toTheme.AccentLight
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Run explicit styling on all static panels
+    pcall(function()
+        updatePanelTheme(main, true)
+        updateBottomBarTheme()
+        updateAdminPanelTheme()
+        for _, name in ipairs({"Invisible Steal Panel", "Admin Command Panel", "Command Cooldowns", "Actions", "Steal Panel", "Steal Target"}) do
+            updatePanelTheme(panels[name], false)
+        end
+        updatePanelTheme(actionSettingsPanel, false)
+        updatePanelTheme(tpSpeedSettingsPanel, false)
+    end)
+    
+    -- Fallback/Recursive styling for other dynamic frames (excluding mainBody descendants!)
+    local function updateInstanceColors(inst)
+        local shouldStyle = true
+        if inst:IsA("GuiObject") or inst:IsA("UIStroke") then
+            -- AVOID COLOR COLLISION BUG: Skip styling anything inside the tab mainBody dynamically
+            if mainBody and inst:IsDescendantOf(mainBody) then return end
+            
+            -- Avoid updating main structures explicitly styled above
+            if inst == main or inst == bottomBar or inst == apBG then
+                shouldStyle = false
+            end
+            for _, p in ipairs({"Invisible Steal Panel", "Admin Command Panel", "Command Cooldowns", "Actions", "Steal Panel", "Steal Target"}) do
+                if inst == panels[p] then
+                    shouldStyle = false
+                end
+            end
+            if inst == actionSettingsPanel or inst == tpSpeedSettingsPanel then
+                shouldStyle = false
+            end
+
+            if shouldStyle then
+                local bgKeys = {
+                    Background=true, MainBackground=true, Panel=true, Row=true, RowHover=true,
+                    SoftButton=true, SoftButtonHover=true, SoftAccent=true, SoftAccentHover=true,
+                    ToggleOff=true, ToggleOff2=true, InputBg=true, SliderBg=true,
+                    BlacklistHover=true, BlacklistLeave=true
+                }
+                local textKeys = {
+                    Text=true, Dim=true, Accent=true, AccentLight=true,
+                    Green=true, Red=true, Red2=true, Stroke=true
+                }
+                local properties = {
+                    BackgroundColor3 = bgKeys,
+                    TextColor3 = textKeys,
+                    PlaceholderColor3 = textKeys,
+                    Color = textKeys
+                }
+                
+                for prop, allowedKeys in pairs(properties) do
+                    pcall(function()
+                        local current = inst[prop]
+                        if typeof(current) == "Color3" then
+                            -- PROTECT WHITE TEXT ON SPECIFIC BUTTONS FROM THEME CONVERSION
+                            if prop == "TextColor3" and inst.Name == "WhiteTextBtn" then
+                                return
+                            end
+                            if prop == "BackgroundColor3" and inst.Name == "WhiteSliderKnob" then
+                                return
+                            end
+                            for k, val in pairs(fromTheme) do
+                                if allowedKeys[k] then
+                                    if (current.R - val.R)^2 + (current.G - val.G)^2 + (current.B - val.B)^2 < 0.0001 then
+                                        inst[prop] = toTheme[k]
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end)
+                end
+            end
+        end
+        for _, child in ipairs(inst:GetChildren()) do
+            updateInstanceColors(child)
+        end
+    end
+    
+    pcall(function()
+        local sg = playerGui:FindFirstChild("SXEHub_V3")
+        if sg then updateInstanceColors(sg) end
+        if _G.updateLogoImage then
